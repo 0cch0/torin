@@ -21,6 +21,7 @@ Peer :: struct {
 	state:    Peer_State,
 	socket:   net.TCP_Socket,
 	session:  ^Session,
+	send:     Buffer,
 	recv:     Buffer,
 	id:       [20]byte,
 	unchoked: bool,
@@ -173,55 +174,84 @@ peer_handshake :: proc(peer: ^Peer) {
 }
 
 peer_recv :: proc(peer: ^Peer) {
-	nbio.recv_poly(peer.socket, {buffer_writable(&peer.recv)}, peer, proc(op: ^nbio.Operation, peer: ^Peer) {
-		if op.recv.err != nil {
-			peer_close(peer)
-			return
-		}
-
-		buffer_commit(&peer.recv, op.recv.received)
-
-		if buffer_length(&peer.recv) >= 68 && peer.state == .Handshake {
-			handshake := peer.session.handshake[:]
-			handshake_recv := buffer_next(&peer.recv, 68)
-			same_protocol := mem.compare(handshake[:20], handshake_recv[:20]) == 0
-			same_info_hash := mem.compare(handshake[28:48], handshake_recv[28:48]) == 0
-			if !same_protocol || !same_info_hash {
+	nbio.recv_poly(
+		peer.socket,
+		{buffer_writable(&peer.recv)},
+		peer,
+		proc(op: ^nbio.Operation, peer: ^Peer) {
+			if op.recv.err != nil {
 				peer_close(peer)
 				return
 			}
-			copy(peer.id[:], handshake_recv[48:])
-			peer.state = .Connected
-		}
 
-		for peer.state == .Connected {
-			if buffer_length(&peer.recv) < 4 do break
+			buffer_commit(&peer.recv, op.recv.received)
 
-			prefix := endian.get_u32(buffer_slice(&peer.recv)[:4], .Big) or_break
-			prefix_length := int(prefix)
-			if prefix_length == 0 {
+			if buffer_length(&peer.recv) >= 68 && peer.state == .Handshake {
+				handshake := peer.session.handshake[:]
+				handshake_recv := buffer_next(&peer.recv, 68)
+				same_protocol := mem.compare(handshake[:20], handshake_recv[:20]) == 0
+				same_info_hash := mem.compare(handshake[28:48], handshake_recv[28:48]) == 0
+				if !same_protocol || !same_info_hash {
+					peer_close(peer)
+					return
+				}
+				copy(peer.id[:], handshake_recv[48:])
+				peer.state = .Connected
+			}
+
+			for peer.state == .Connected {
+				if buffer_length(&peer.recv) < 4 do break
+
+				prefix := endian.get_u32(buffer_slice(&peer.recv)[:4], .Big) or_break
+				prefix_length := int(prefix)
+				if prefix_length == 0 {
+					buffer_compact(&peer.recv)
+					continue
+				}
+
+				if buffer_length(&peer.recv) < 4 + prefix_length do break
+
+				buffer_next(&peer.recv, 4)
+				message := Peer_Message(buffer_next(&peer.recv, 1)[0])
+				payload := buffer_next(&peer.recv, prefix_length - 1)
+
+				#partial switch message {
+				case .Choke:
+					peer.unchoked = false
+				case .Unchoke:
+					peer.unchoked = true
+				case .Extended:
+					_message := payload[0]
+					_payload := payload[1:]
+
+					if _message == 0 {
+						value := bencode.decode(_payload) or_break
+						m := value.(bencode.Dict)
+						metadata_size := m["metadata_size"].(int)
+						num_pieces := (metadata_size + ((1 << 14) - 1)) / (1 << 14)
+
+						for i in 0 ..< num_pieces {
+							// todo
+							// request info bytes pieces
+							buf: []byte
+
+
+							// nbio.send_poly(
+							// 	peer.socket,
+							// 	{buf},
+							// 	peer,
+							// 	proc(op: ^nbio.Operation, peer: ^Peer) {
+
+							// 	},
+							// )
+						}
+					}
+				}
+
 				buffer_compact(&peer.recv)
-				continue
 			}
 
-			if buffer_length(&peer.recv) < 4 + prefix_length do break
-
-			buffer_next(&peer.recv, 4)
-			message := Peer_Message(buffer_next(&peer.recv, 1)[0])
-			payload := buffer_next(&peer.recv, prefix_length - 1)
-
-			#partial switch message {
-			case .Choke:
-				peer.unchoked = false
-			case .Unchoke:
-				peer.unchoked = true
-			case .Extended:
-				value, e := bencode.decode(payload)
-			}
-
-			buffer_compact(&peer.recv)
-		}
-
-		peer_recv(peer)
-	})
+			peer_recv(peer)
+		},
+	)
 }
